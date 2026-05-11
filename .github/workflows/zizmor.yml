@@ -23,19 +23,152 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      security-events: write # required to upload SARIF to code scanning
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
-      - name: Setup Python
-        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
-          python-version: '3.12'
+          enable-cache: true
+          activate-environment: true
+          cache-suffix: v1.24.1
+          cache-dependency-glob: ''
 
-      - name: Install zizmor
-        run: python -m pip install --disable-pip-version-check "zizmor==1.24.1"
+      - name: Get changed files
+        if: github.event_name == 'pull_request'
+        id: changed-files
+        uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
+        with:
+          files: |
+            **/*.yaml
+            **/*.yml
 
       - name: Run zizmor audit
-        run: zizmor . --persona=auditor
+        id: run-zizmor
+        shell: bash
+        env:
+          INPUTS_SCAN_SCOPE: ${{ github.event_name == 'pull_request' && 'changed' || 'all' }}
+          INPUTS_PATHS: .
+          INPUTS_SEVERITY_LEVEL: LOW
+          INPUTS_CONFIDENCE_LEVEL: LOW
+          INPUTS_OUTPUT_FORMAT: plain
+          INPUTS_PERSONA: auditor
+          ZIZMOR_VERSION: v1.24.1
+          INPUTS_ALL_CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
+        run: |
+          set +e
+
+          SARIF_FILE="zizmor-report.sarif"
+          REPORT_FILE="zizmor-report.${INPUTS_OUTPUT_FORMAT}"
+
+          CONFIDENCE=$(echo "$INPUTS_CONFIDENCE_LEVEL" | tr '[:upper:]' '[:lower:]')
+          case "$INPUTS_SEVERITY_LEVEL" in
+            "LOW")
+              SEVERITY="informational"
+              ;;
+            "MEDIUM")
+              SEVERITY="medium"
+              ;;
+            "HIGH"|"CRITICAL")
+              SEVERITY="high"
+              ;;
+            *)
+              SEVERITY="high"
+              ;;
+          esac
+
+          if [[ "$INPUTS_SCAN_SCOPE" == "changed" && -n "$INPUTS_ALL_CHANGED_FILES" ]]; then
+            echo "Changes in YAML files detected. Running Zizmor across repository workflows."
+
+            uvx "zizmor==${ZIZMOR_VERSION#v}" \
+              --persona "$INPUTS_PERSONA" \
+              --min-confidence "$CONFIDENCE" \
+              --min-severity "$SEVERITY" \
+              --quiet \
+              --format sarif \
+              . > "$SARIF_FILE"
+
+            uvx "zizmor==${ZIZMOR_VERSION#v}" \
+              --persona "$INPUTS_PERSONA" \
+              --min-confidence "$CONFIDENCE" \
+              --min-severity "$SEVERITY" \
+              --format plain \
+              .
+
+            EXIT_CODE="$?"
+            echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+            echo "report_path=$REPORT_FILE" >> "$GITHUB_OUTPUT"
+          elif [[ "$INPUTS_SCAN_SCOPE" == "all" ]]; then
+            uvx "zizmor==${ZIZMOR_VERSION#v}" \
+              --persona "$INPUTS_PERSONA" \
+              --min-confidence "$CONFIDENCE" \
+              --min-severity "$SEVERITY" \
+              --quiet \
+              --format sarif \
+              "$INPUTS_PATHS" > "$SARIF_FILE"
+
+            uvx "zizmor==${ZIZMOR_VERSION#v}" \
+              --persona "$INPUTS_PERSONA" \
+              --min-confidence "$CONFIDENCE" \
+              --min-severity "$SEVERITY" \
+              --format "$INPUTS_OUTPUT_FORMAT" \
+              "$INPUTS_PATHS" > "$REPORT_FILE"
+
+            EXIT_CODE="$?"
+            echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+            echo "report_path=$REPORT_FILE" >> "$GITHUB_OUTPUT"
+          else
+            echo "No changed YAML files to scan."
+            echo "exit_code=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Add SARIF security-severity to properties
+        if: hashFiles('zizmor-report.sarif') != ''
+        shell: bash
+        run: |
+          jq '
+            .runs[0].results |= map(
+              .properties["security-severity"] = (
+                if .level == "error" then "8.0"
+                elif .level == "warning" then "5.0"
+                elif .level == "note" then "3.0"
+                elif .level == "none" then "0.0"
+                else "3.0"
+                end
+              )
+            )
+          ' zizmor-report.sarif > updated-report.sarif
+          mv updated-report.sarif zizmor-report.sarif
+
+      - name: Upload reports
+        if: hashFiles('zizmor-report.*') != ''
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4.3.3
+        with:
+          name: zizmor-results
+          path: zizmor-report.*
+          retention-days: 7
+
+      - name: Upload SARIF
+        if: github.event.repository.private == false && hashFiles('zizmor-report.sarif') != ''
+        uses: github/codeql-action/upload-sarif@95e58e9a2cdfd71adc6e0353d5c52f41a045d225 # v4.35.2
+        with:
+          sarif_file: zizmor-report.sarif
+          category: zizmor
+
+      - name: Complete with exit code
+        if: always()
+        shell: bash
+        env:
+          EXIT_CODE: ${{ steps.run-zizmor.outputs.exit_code }}
+        run: |
+          set +e
+          if [[ -n "$EXIT_CODE" ]]; then
+            exit "$EXIT_CODE"
+          else
+            echo "No exit code set, assuming success"
+            exit 0
+          fi
