@@ -13,20 +13,23 @@ env:
   SERVER_PRESET: 'node-server'
 
 permissions:
-  contents: write
-  id-token: write
-  pull-requests: write
+  contents: read
 
 jobs:
   release:
     name: Release
     if: "!contains(github.event.head_commit.message, 'ci: changeset release')"
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # required to commit, push, and create GitHub releases
+      id-token: write # required for npm trusted publishing
+      pull-requests: write # required for changeset release PR updates
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Check for changesets
         id: changesets
         run: |
@@ -40,7 +43,7 @@ jobs:
         if: steps.changesets.outputs.has_changesets == 'true'
         run: npx nx-cloud start-ci-run --distribute-on=".nx/workflows/dynamic-changesets.yaml"
       - name: Setup Tools
-        uses: TanStack/config/.github/setup@main
+        uses: TanStack/config/.github/setup@1ba8c18d3eb01c208a59fc27c3076c9d10bdc9a8 # main
       - name: Run Tests
         if: steps.changesets.outputs.has_changesets == 'true'
         run: pnpm run test:ci --parallel=3
@@ -80,10 +83,27 @@ jobs:
           fi
       - name: Publish Packages
         if: steps.commit.outputs.committed == 'true'
-        run: pnpm run changeset:publish ${{ steps.dist-tag.outputs.tag && format('--tag {0}', steps.dist-tag.outputs.tag) }}
+        env:
+          DIST_TAG: ${{ steps.dist-tag.outputs.tag }}
+        run: |
+          if [ -n "$DIST_TAG" ]; then
+            pnpm run changeset:publish --tag "$DIST_TAG"
+          else
+            pnpm run changeset:publish
+          fi
       - name: Create GitHub Release
         if: steps.commit.outputs.committed == 'true'
-        run: node scripts/create-github-release.mjs ${{ steps.dist-tag.outputs.prerelease == 'true' && '--prerelease' }} ${{ steps.dist-tag.outputs.latest == 'true' && '--latest' }}
         env:
+          IS_PRERELEASE: ${{ steps.dist-tag.outputs.prerelease }}
+          IS_LATEST: ${{ steps.dist-tag.outputs.latest }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ARGS=()
+          if [ "$IS_PRERELEASE" = 'true' ]; then
+            ARGS+=(--prerelease)
+          fi
+          if [ "$IS_LATEST" = 'true' ]; then
+            ARGS+=(--latest)
+          fi
+          node scripts/create-github-release.mjs "${ARGS[@]}"

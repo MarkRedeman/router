@@ -1,10 +1,7 @@
 name: Bundle Size
 
 on:
-  # We use `pull_request_target` to split trust boundaries across jobs:
-  # - `benchmark-pr` checks out PR merge code and runs it as untrusted with read-only permissions.
-  # - `comment-pr` runs trusted base-repo code with limited write access to upsert the PR comment.
-  pull_request_target:
+  pull_request:
     paths:
       - 'packages/**'
       - 'benchmarks/**'
@@ -27,20 +24,20 @@ env:
 jobs:
   benchmark-pr:
     name: Benchmark PR
-    if: github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       current_json_b64: ${{ steps.capture.outputs.current_json_b64 }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: refs/pull/${{ github.event.pull_request.number }}/merge
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Tools
-        uses: TanStack/config/.github/setup@main
+        uses: TanStack/config/.github/setup@1ba8c18d3eb01c208a59fc27c3076c9d10bdc9a8 # main
 
       - name: Measure Bundle Size
         run: pnpm nx run @benchmarks/bundle-size:build --outputStyle=stream --skipRemoteCache
@@ -54,15 +51,15 @@ jobs:
 
   comment-pr:
     name: Upsert PR Comment
-    if: github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     needs: benchmark-pr
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: write # required to upsert sticky PR comments
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -87,20 +84,24 @@ jobs:
           fi
 
       - name: Build PR Report
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DASHBOARD_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/benchmarks/bundle-size/
         run: |
           node scripts/benchmarks/bundle-size/pr-report.mjs \
             --current benchmarks/bundle-size/results/current.json \
             --history benchmarks/bundle-size/results/history-data.js \
             --output benchmarks/bundle-size/results/pr-comment.md \
-            --base-sha "${{ github.event.pull_request.base.sha }}" \
-            --dashboard-url "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/benchmarks/bundle-size/"
+            --base-sha "$BASE_SHA" \
+            --dashboard-url "$DASHBOARD_URL"
 
       - name: Upsert Sticky PR Comment
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           node scripts/benchmarks/common/upsert-pr-comment.mjs \
-            --pr "${{ github.event.pull_request.number }}" \
+            --pr "$PR_NUMBER" \
             --body-file benchmarks/bundle-size/results/pr-comment.md
 
   benchmark-main:
@@ -108,15 +109,16 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository_owner == 'TanStack'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write # required to publish benchmark history to gh-pages
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Tools
-        uses: TanStack/config/.github/setup@main
+        uses: TanStack/config/.github/setup@1ba8c18d3eb01c208a59fc27c3076c9d10bdc9a8 # main
 
       - name: Measure Bundle Size
         run: pnpm nx run @benchmarks/bundle-size:build --outputStyle=stream --skipRemoteCache
